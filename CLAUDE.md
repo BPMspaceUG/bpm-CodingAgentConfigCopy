@@ -85,6 +85,8 @@ CodingAgentConfig_<HOST>_<USER>_<TOOL>_<YYMMDD-HHMMSS>.zip
 
 Settings are bundled with `cac push` but only extracted by `cac pull` when the bundle's hostname AND username match the target. This prevents host-specific config (e.g. `teammateMode: "tmux"`) from being overwritten by bundles from other hosts.
 
+A same-origin pull merges `settings.json` into the live file instead of replacing it: live file is the base, the bundle only adds missing top-level keys and missing entries inside top-level objects (each whole; `statusLine` always whole), `hooks` are a per-event union without duplicate hooks, nothing local is removed (#167, `_bundle_merge_settings_json`). No jq, invalid JSON or an unexpected `hooks` shape → live file untouched.
+
 `.claude.json` stays in the credential list but is merged, not moved, when the bundle comes from another host or user: only `oauthAccount` is taken from the bundle, all other keys (`mcpServers`, `projects`, `machineID`, `userID` …) stay local (#136, `_bundle_merge_claude_json`). No jq, invalid JSON or no `oauthAccount` in the bundle → local file untouched.
 
 ## Installation Paths

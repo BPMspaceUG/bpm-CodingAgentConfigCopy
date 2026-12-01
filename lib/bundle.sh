@@ -301,6 +301,107 @@ _bundle_merge_claude_json() {
     return 0
 }
 
+# Issue #167: the live settings file (~/.claude/settings.json) carries hooks,
+# env, statusLine and plugins added after the bundle was pushed; replacing it
+# silently switches off guards. The live file is the base: the bundle only adds
+# top-level keys the live file lacks, and inside a top-level object (env,
+# enabledPlugins, extraKnownMarketplaces, permissions …) only the entries it
+# lacks, each taken whole: one setting is never assembled from two files, and
+# statusLine is always taken whole. `hooks` become a per-event union: a bundled
+# entry adds only the hooks not yet present under the same matcher (same
+# command, or the same hook object when it has no command). Nothing local is
+# ever removed. Without jq, when either file is not a JSON object, or when a
+# hooks section has an unexpected shape, the live file stays untouched and the
+# reason is printed.
+# Usage: _bundle_merge_settings_json <bundled-file> <local-file> <username> <timestamp> <entry>
+# Returns: 0 (a skipped merge is not an extract failure)
+_bundle_merge_settings_json() {
+    local src="$1" dst="$2" username="$3" timestamp="$4" entry="$5"
+
+    if ! command -v jq >/dev/null 2>&1; then
+        echo "  skipped (jq not installed, cannot merge; live file kept): ${entry}"
+        return 0
+    fi
+    if ! jq -e 'type == "object"' "$dst" >/dev/null 2>&1; then
+        echo "  skipped (live file is not valid JSON; kept as is): ${entry}"
+        return 0
+    fi
+    if ! jq -e 'type == "object"' "$src" >/dev/null 2>&1; then
+        echo "  skipped (bundled file is not valid JSON; live file kept): ${entry}"
+        return 0
+    fi
+    local hooks_shape='(.hooks // {}) | type == "object" and all(.[];
+        type == "array" and all(.[]; type == "object" and (.hooks | type) == "array"
+            and all(.hooks[]; type == "object")))'
+    if ! jq -e "$hooks_shape" "$dst" >/dev/null 2>&1 || ! jq -e "$hooks_shape" "$src" >/dev/null 2>&1; then
+        echo "  skipped (hooks section has an unexpected shape; live file kept): ${entry}"
+        return 0
+    fi
+
+    local tmp
+    if ! tmp=$(mktemp "${dst}.cac-merge.XXXXXX"); then
+        utils_warn "Merge of ${entry} skipped (mktemp failed); live file kept"
+        return 0
+    fi
+    # shellcheck disable=SC2016  # jq program, not shell expansion
+    if ! jq --slurpfile bundled "$src" '
+        def add_missing($b): reduce ($b | keys_unsorted[]) as $k (.; if has($k) then . else .[$k] = $b[$k] end);
+        def fill($b):
+            reduce ($b | keys_unsorted[]) as $k (.;
+                if has($k) | not then .[$k] = $b[$k]
+                elif $k != "statusLine" and (.[$k] | type) == "object" and ($b[$k] | type) == "object"
+                then .[$k] |= add_missing($b[$k])
+                else . end);
+        def same_matcher_hooks($list; $m):
+            [$list[] | select((.matcher // "") == $m) | .hooks[]];
+        def add_entry($e):
+            . as $list
+            | same_matcher_hooks($list; $e.matcher // "") as $present
+            | ($present | map(.command | select(. != null))) as $present_commands
+            | ($e | .hooks |= map(select(
+                  if .command != null then (.command as $c | $present_commands | index([$c]) | not)
+                  else (. as $h | $present | index([$h]) | not) end))) as $missing
+            | if ($missing.hooks | length) == 0 then $list else $list + [$missing] end;
+        $bundled[0] as $b
+        | (if has("hooks") or ($b | has("hooks")) then
+              reduce (($b.hooks // {}) | keys_unsorted[]) as $ev ((.hooks // {});
+                  .[$ev] = reduce ($b.hooks[$ev] // [])[] as $e ((.[$ev] // []); add_entry($e)))
+           else null end) as $hooks
+        | fill($b | del(.hooks))
+        | if $hooks == null then . else .hooks = $hooks end
+    ' "$dst" > "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        utils_warn "Merge of ${entry} failed; live file kept"
+        return 0
+    fi
+
+    if cmp -s "$tmp" <(jq . "$dst"); then
+        rm -f "$tmp"
+        echo "  merged (nothing new in bundle; nothing local removed): ${entry}"
+        return 0
+    fi
+
+    local added_keys added_hooks
+    # shellcheck disable=SC2016  # jq program, not shell expansion
+    added_keys=$(jq -rn --slurpfile l "$dst" --slurpfile m "$tmp" '
+        [$m[0] | paths(scalars) | map(tostring) | join(".")] - [$l[0] | paths(scalars) | map(tostring) | join(".")]
+        | map(select(startswith("hooks.") | not) | split(".")[0]) | unique | join(", ")')
+    # shellcheck disable=SC2016  # jq program, not shell expansion
+    added_hooks=$(jq -rn --slurpfile l "$dst" --slurpfile m "$tmp" '
+        def hook_count($s): [$s.hooks // {} | .[][]?.hooks[]?] | length;
+        hook_count($m[0]) - hook_count($l[0])')
+
+    _bundle_backup_file "$dst" "$entry" "$timestamp"
+    if ! mv "$tmp" "$dst"; then
+        rm -f "$tmp"
+        utils_warn "Merge of ${entry} could not be written; live file kept"
+        return 0
+    fi
+    security_secure_file "$dst" "$username"
+    echo "  merged (live file kept as base; added from bundle: ${added_keys:-no keys}, ${added_hooks} hook(s); nothing local removed): ${entry}"
+    return 0
+}
+
 # Rewrite baked-in source-user home paths in an extracted file to the target home.
 # Issue #81: .claude.json embeds absolute /home/<sourceuser> paths (hook commands,
 # MCP server binaries, per-project keys). On a cross-user pull these must point at
@@ -475,6 +576,16 @@ bundle_extract() {
         # login identity into an existing local .claude.json.
         if [[ "$entry" == ".claude.json" && "$same_origin" == "false" && -f "$dst_file" ]]; then
             _bundle_merge_claude_json "$src_file" "$dst_file" "$username" "$timestamp" "$bundle_host"
+            continue
+        fi
+
+        # Issue #167: a live settings file is merged into, never replaced.
+        if [[ -n "${settings_files_map[$entry]+isset}" && -f "$dst_file" ]]; then
+            if [[ "$entry" == *.json ]]; then
+                _bundle_merge_settings_json "$src_file" "$dst_file" "$username" "$timestamp" "$entry"
+            else
+                echo "  skipped (no merge rule for this settings file type; live file kept): $entry"
+            fi
             continue
         fi
 

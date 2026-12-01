@@ -1,0 +1,46 @@
+{
+  "env": {
+    "DISABLE_AUTOUPDATER": "0",
+    "BUNDLE_ONLY_ENV_FIXTURE": "1"
+  },
+  "permissions": {
+    "defaultMode": "auto",
+    "allow": [
+      "Bash(docker:*)"
+    ]
+  },
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/c-bpm-hk-next-step-guard.sh",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/bundle-only-stop-FIXTURE.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash $HOME/.claude/hooks/bundle-only-prompt-FIXTURE.sh",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "bash /old/statusline-FIXTURE.sh"
+  },
+  "theme": "dark"
+}

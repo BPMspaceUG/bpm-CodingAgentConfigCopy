@@ -357,6 +357,14 @@ main() {
         echo ""
     fi
 
+    # Run Issue #167 tests (same-origin pull merges settings.json, live hooks survive)
+    if $run_all || [[ "$filter" == "issue_167" ]] || [[ "$filter" == "167" ]]; then
+        if ! run_test_suite "Issue #167 Tests" "test_issue_167.sh"; then
+            exit_code=1
+        fi
+        echo ""
+    fi
+
     # Run Issue #166 tests (hosts log in, containers use the token; cac never bundles it)
     if $run_all || [[ "$filter" == "issue_166" ]] || [[ "$filter" == "166" ]]; then
         if ! run_test_suite "Issue #166 Tests" "test_issue_166.sh"; then
